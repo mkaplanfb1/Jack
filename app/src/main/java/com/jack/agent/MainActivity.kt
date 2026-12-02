@@ -67,7 +67,7 @@ class MainActivity : Activity() {
         layout.addView(info)
         layout.addView(accessibility)
         layout.addView(chatgpt)
-        layout.addView(bridge)
+        layout.addView(termux)
         setContentView(layout)
     }
 }
