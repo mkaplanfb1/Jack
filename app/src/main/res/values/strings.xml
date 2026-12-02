@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">JACK</string>
+    <string name="accessibility_description">JACK yalnızca ChatGPT ekranındaki görev işaretlerini algılar ve izin verilen salt okunur ölçümleri Termux köprüsünden alır.</string>
+</resources>
