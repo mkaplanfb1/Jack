@@ -128,6 +128,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        conversation.text = prefs.getString("jack_history", "JACK hazır.")
+
+        val replyReady = prefs.getBoolean("chat_reply_ready", false)
+        val reply = prefs.getString("chat_reply", "").orEmpty()
+
+        if (replyReady && reply.isNotBlank()) {
+            val old = prefs.getString("jack_history", "").orEmpty()
+            val updated = old + "\n\nJACK:\n" + reply
+            prefs.edit()
+                .putString("jack_history", updated)
+                .putBoolean("chat_reply_ready", false)
+                .apply()
+            conversation.text = updated
+        } else {
+            conversation.text =
+                prefs.getString("jack_history", "JACK hazır.\n")
+        }
+
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 }

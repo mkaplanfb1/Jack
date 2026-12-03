@@ -2,6 +2,8 @@ package com.jack.agent
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -13,11 +15,30 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.graphics.Color
 import android.view.ViewGroup
+import org.json.JSONObject
+import org.json.JSONTokener
 
 class ChatGPTBrowserActivity : Activity() {
 
     private lateinit var webView: WebView
     private lateinit var progress: ProgressBar
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy {
+        getSharedPreferences("jack_state", MODE_PRIVATE)
+    }
+
+    private var baselineReply = ""
+    private var candidateReply = ""
+    private var stableCount = 0
+    private var pageReady = false
+
+    private val captureLoop = object : Runnable {
+        override fun run() {
+            if (!pageReady || isFinishing) return
+            captureAssistantReply()
+            handler.postDelayed(this, 900)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,12 +66,12 @@ class ChatGPTBrowserActivity : Activity() {
         }
 
         toolbar.addView(back)
-        toolbar.addView(
-            status,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
+        toolbar.addView(status, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ))
 
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progress = ProgressBar(this, null,
+            android.R.attr.progressBarStyleHorizontal)
         progress.max = 100
 
         webView = WebView(this)
@@ -62,7 +83,8 @@ class ChatGPTBrowserActivity : Activity() {
             setSupportMultipleWindows(false)
             allowFileAccess = false
             allowContentAccess = false
-            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mixedContentMode =
+                android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
 
         CookieManager.getInstance().apply {
@@ -70,7 +92,14 @@ class ChatGPTBrowserActivity : Activity() {
             setAcceptThirdPartyCookies(webView, true)
         }
 
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                pageReady = true
+                handler.removeCallbacks(captureLoop)
+                handler.post(captureLoop)
+            }
+        }
+
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progress.progress = newProgress
@@ -81,15 +110,9 @@ class ChatGPTBrowserActivity : Activity() {
 
         root.addView(toolbar)
         root.addView(progress)
-        root.addView(
-            webView,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        )
-
+        root.addView(webView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
         setContentView(root)
 
         if (savedInstanceState == null) {
@@ -99,21 +122,79 @@ class ChatGPTBrowserActivity : Activity() {
         }
     }
 
+    private fun captureAssistantReply() {
+        val waiting = prefs.getBoolean("chat_waiting_reply", false)
+
+        val script = """
+            (function() {
+              const nodes = document.querySelectorAll(
+                '[data-message-author-role="assistant"]'
+              );
+              const last = nodes.length ? nodes[nodes.length - 1] : null;
+              const text = last ? (last.innerText || last.textContent || '').trim() : '';
+              const buttons = Array.from(document.querySelectorAll('button'));
+              const generating = buttons.some(b => {
+                const s = ((b.getAttribute('aria-label') || '') + ' ' +
+                  (b.getAttribute('data-testid') || '')).toLowerCase();
+                return s.includes('stop') || s.includes('durdur');
+              });
+              return JSON.stringify({text: text, generating: generating});
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(script) { raw ->
+            try {
+                val decoded = JSONTokener(raw ?: "null").nextValue() as? String
+                    ?: return@evaluateJavascript
+                val result = JSONObject(decoded)
+                val text = result.optString("text").trim()
+                val generating = result.optBoolean("generating")
+
+                if (!waiting) {
+                    if (text.isNotBlank()) baselineReply = text
+                    candidateReply = ""
+                    stableCount = 0
+                    return@evaluateJavascript
+                }
+
+                if (text.isBlank() || text == baselineReply || generating) {
+                    candidateReply = ""
+                    stableCount = 0
+                    return@evaluateJavascript
+                }
+
+                if (text == candidateReply) {
+                    stableCount++
+                } else {
+                    candidateReply = text
+                    stableCount = 1
+                }
+
+                if (stableCount >= 2) {
+                    prefs.edit()
+                        .putString("chat_reply", text)
+                        .putBoolean("chat_reply_ready", true)
+                        .putBoolean("chat_waiting_reply", false)
+                        .putLong("chat_reply_at", System.currentTimeMillis())
+                        .apply()
+
+                    baselineReply = text
+                    candidateReply = ""
+                    stableCount = 0
+                }
+            } catch (_: Exception) {
+                // DOM henüz hazır değil; sonraki turda tekrar dene.
+            }
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         webView.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 
-    @Deprecated("Deprecated in Android API")
-    override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            super.onBackPressed()
-        }
-    }
-
     override fun onDestroy() {
+        handler.removeCallbacks(captureLoop)
         if (::webView.isInitialized) {
             webView.stopLoading()
             webView.destroy()
