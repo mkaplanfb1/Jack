@@ -1,7 +1,6 @@
 package com.jack.agent
 
 import android.app.Activity
-import android.content.Intent
 import android.os.Bundle
 import android.graphics.Color
 import android.view.Gravity
@@ -12,6 +11,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.jack.agent.core.AgentCore
+import com.jack.agent.core.TaskType
+import com.jack.agent.memory.JackMemoryDb
 
 class MainActivity : Activity() {
 
@@ -19,8 +21,11 @@ class MainActivity : Activity() {
         getSharedPreferences("jack_state", MODE_PRIVATE)
     }
 
+    private val agentCore = AgentCore()
+
     private lateinit var conversation: TextView
     private lateinit var input: EditText
+    private lateinit var scroll: ScrollView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,8 +44,8 @@ class MainActivity : Activity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Kişisel teknik asistan"
-            textSize = 13f
+            text = "Yerel çekirdek aktif · Harici model bağlı değil"
+            textSize = 12f
             setTextColor(Color.LTGRAY)
         }
 
@@ -51,7 +56,7 @@ class MainActivity : Activity() {
             text = prefs.getString("jack_history", "JACK hazır. Mesajını yaz.")
         }
 
-        val scroll = ScrollView(this).apply {
+        scroll = ScrollView(this).apply {
             addView(conversation)
         }
 
@@ -71,13 +76,6 @@ class MainActivity : Activity() {
             setOnClickListener { sendMessage() }
         }
 
-        val settings = Button(this).apply {
-            text = "Erişilebilirlik ayarları"
-            setOnClickListener {
-                startActivity(Intent("android.settings.ACCESSIBILITY_SETTINGS"))
-            }
-        }
-
         root.addView(title)
         root.addView(subtitle)
         root.addView(
@@ -88,7 +86,6 @@ class MainActivity : Activity() {
         )
         root.addView(input)
         root.addView(send)
-        root.addView(settings)
 
         setContentView(root)
     }
@@ -101,29 +98,42 @@ class MainActivity : Activity() {
             return
         }
 
-        if (prefs.getString("pending_message", "").orEmpty().isNotEmpty()) {
-            Toast.makeText(this, "Önceki mesaj henüz aktarılmadı.", Toast.LENGTH_LONG).show()
-            return
+        val decision = agentCore.understand(message)
+        var reply = decision.response
+
+        if (decision.type != TaskType.CHAT &&
+            decision.type != TaskType.UNKNOWN) {
+            val db = JackMemoryDb(this)
+            try {
+                db.addMemory(
+                    category = "experience",
+                    title = "İşlem planı: ${decision.type}",
+                    body = "İstek: $message\n\n${decision.response}",
+                    source = "jack_local_core",
+                    scope = "local_session",
+                    confidence = 0.2,
+                    verificationStatus = "unverified",
+                    tags = "task,${decision.type.name.lowercase()}"
+                )
+                reply += "\n\nHafıza: Plan yerel veritabanına kaydedildi (doğrulanmamış)."
+            } catch (e: Exception) {
+                reply += "\n\nHafıza kaydı başarısız: ${e.message ?: "bilinmeyen hata"}"
+            } finally {
+                db.close()
+            }
         }
 
-        val history = prefs.getString("jack_history", "").orEmpty()
-        val updated = history + "\n\nSEN:\n" + message
+        val oldHistory = prefs.getString("jack_history", "").orEmpty()
+        val updated = oldHistory +
+            "\n\nSEN:\n$message\n\nJACK:\n$reply"
 
         prefs.edit()
             .putString("jack_history", updated)
-            .putString("pending_message", message)
+            .remove("pending_message")
             .apply()
 
         conversation.text = updated
         input.text.clear()
-
-        val launch = packageManager.getLaunchIntentForPackage("com.openai.chatgpt")
-
-        if (launch != null) {
-            startActivity(launch)
-            Toast.makeText(this, "Mesaj ChatGPT'ye aktarılmak üzere hazırlandı.", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(this, "ChatGPT uygulaması bulunamadı.", Toast.LENGTH_LONG).show()
-        }
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 }
