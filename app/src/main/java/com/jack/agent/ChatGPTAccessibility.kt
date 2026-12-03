@@ -12,65 +12,107 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ChatGPTAccessibility : AccessibilityService() {
+
     private val worker = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
-    private val prefs by lazy { getSharedPreferences("jack_state", MODE_PRIVATE) }
+    private val prefs by lazy {
+        getSharedPreferences("jack_state", MODE_PRIVATE)
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.packageName?.toString() != CHATGPT_PACKAGE) return
         if (!busy.compareAndSet(false, true)) return
 
-        var handedToWorker = false
         try {
-            val root = rootInActiveWindow
-            if (root == null) {
-                busy.set(false)
+            val root = rootInActiveWindow ?: return
+
+            // 1. JACK'ten gelen kullanıcı mesajını ChatGPT kutusuna aktar.
+            val pending = prefs.getString("pending_message", "").orEmpty()
+
+            if (pending.isNotBlank()) {
+                val edit = findEditable(root, 0)
+                if (edit != null) {
+                    val current = edit.text?.toString().orEmpty()
+
+                    if (current.isBlank()) {
+                        val args = Bundle().apply {
+                            putCharSequence(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                                pending
+                            )
+                        }
+
+                        if (edit.performAction(
+                                AccessibilityNodeInfo.ACTION_SET_TEXT,
+                                args
+                            )
+                        ) {
+                            prefs.edit()
+                                .remove("pending_message")
+                                .putBoolean("chat_draft_ready", true)
+                                .apply()
+                        }
+                    }
+                    edit.recycle()
+                }
                 return
             }
+
+            // 2. Mevcut RAM görevini koru.
             val texts = ArrayList<String>()
             collectText(root, texts, 0)
-            val joined = texts.joinToString("\n")
-            if (!joined.contains(RAM_MARKER)) {
-                busy.set(false)
-                return
-            }
 
-            val markerContext = texts.firstOrNull { it.contains(RAM_MARKER) } ?: joined
+            if (texts.none { it.contains(RAM_MARKER) }) return
+
+            val markerContext = texts.firstOrNull {
+                it.contains(RAM_MARKER)
+            } ?: return
+
             val hash = sha256(markerContext)
-            if (prefs.getString("last_ram_hash", "") == hash) {
-                busy.set(false)
-                return
-            }
+            if (prefs.getString("last_ram_hash", "") == hash) return
 
-            prefs.edit().putString("last_ram_hash", hash).apply()
-            handedToWorker = true
             worker.execute {
                 try {
                     val result = requestRamMeasurement()
-                    runOnUiThreadSafe {
+                    prefs.edit().putString("last_ram_hash", hash).apply()
+                    mainExecutor.execute {
                         insertIntoChatComposer(result)
                     }
                 } catch (e: Exception) {
-                    runOnUiThreadSafe {
-                        insertIntoChatComposer("JACK hata: ${e.message ?: "Termux köprüsüne bağlanılamadı"}.")
+                    mainExecutor.execute {
+                        insertIntoChatComposer(
+                            "JACK hata: ${e.message ?: "Termux bağlantı hatası"}"
+                        )
                     }
                 } finally {
                     busy.set(false)
                 }
             }
+            return
+
         } catch (_: Exception) {
-            busy.set(false)
+            // Sonraki erişilebilirlik olayı tekrar deneyebilir.
         } finally {
-            if (!handedToWorker) busy.set(false)
+            busy.set(false)
         }
     }
 
-    private fun collectText(node: AccessibilityNodeInfo, out: MutableList<String>, depth: Int) {
+    private fun collectText(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        depth: Int
+    ) {
         if (depth > 22) return
-        val text = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
-        if (text.isNotEmpty()) out.add(text)
-        if (desc.isNotEmpty() && desc != text) out.add(desc)
+
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            out.add(it)
+        }
+
+        node.contentDescription?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() }?.let {
+                out.add(it)
+            }
+
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             collectText(child, out, depth + 1)
@@ -78,42 +120,16 @@ class ChatGPTAccessibility : AccessibilityService() {
         }
     }
 
-    private fun requestRamMeasurement(): String {
-        val connection = (URL("http://127.0.0.1:8765/run").openConnection() as HttpURLConnection)
-        connection.requestMethod = "POST"
-        connection.connectTimeout = 2500
-        connection.readTimeout = 5000
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        val body = """{"task":"ram"}"""
-        connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val response = stream.bufferedReader().use { it.readText() }
-        connection.disconnect()
-        if (code !in 200..299) throw IllegalStateException("HTTP $code: $response")
-        val json = JSONObject(response)
-        return "JACK RAM ölçümü:\n${json.optString("output", "Çıktı boş")}\n\nBu metni kontrol edip gönderebilirsin."
-    }
-
-    private fun insertIntoChatComposer(message: String) {
-        val root = rootInActiveWindow ?: return
-        val edit = findEditable(root, 0) ?: return
-        val current = edit.text?.toString().orEmpty()
-        if (current.isNotBlank()) {
-            edit.recycle()
-            return
-        }
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, message)
-        }
-        edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        edit.recycle()
-    }
-
-    private fun findEditable(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+    private fun findEditable(
+        node: AccessibilityNodeInfo,
+        depth: Int
+    ): AccessibilityNodeInfo? {
         if (depth > 22) return null
-        if (node.isEditable && node.isEnabled) return AccessibilityNodeInfo.obtain(node)
+
+        if (node.isEditable && node.isEnabled) {
+            return AccessibilityNodeInfo.obtain(node)
+        }
+
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             val found = findEditable(child, depth + 1)
@@ -123,12 +139,60 @@ class ChatGPTAccessibility : AccessibilityService() {
         return null
     }
 
-    private fun runOnUiThreadSafe(block: () -> Unit) {
-        mainExecutor.execute(block)
+    private fun requestRamMeasurement(): String {
+        val connection =
+            URL("http://127.0.0.1:8765/run").openConnection()
+                as HttpURLConnection
+
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 2500
+        connection.readTimeout = 5000
+        connection.doOutput = true
+        connection.setRequestProperty(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
+
+        connection.outputStream.use {
+            it.write("""{"task":"ram"}""".toByteArray(Charsets.UTF_8))
+        }
+
+        val code = connection.responseCode
+        val stream =
+            if (code in 200..299) connection.inputStream
+            else connection.errorStream
+
+        val response = stream.bufferedReader().use { it.readText() }
+        connection.disconnect()
+
+        if (code !in 200..299) {
+            throw IllegalStateException("HTTP $code: $response")
+        }
+
+        val json = JSONObject(response)
+        return "JACK RAM ölçümü:\n${json.optString("output", "Çıktı boş")}"
+    }
+
+    private fun insertIntoChatComposer(message: String) {
+        val root = rootInActiveWindow ?: return
+        val edit = findEditable(root, 0) ?: return
+
+        if (edit.text.isNullOrBlank()) {
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    message
+                )
+            }
+            edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }
+
+        edit.recycle()
     }
 
     private fun sha256(value: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+        val bytes = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray())
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
