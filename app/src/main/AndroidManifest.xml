@@ -20,6 +20,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ChatGPTBrowserActivity"
+            android:exported="false" />
+
         <service
             android:name=".ChatGPTAccessibility"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"

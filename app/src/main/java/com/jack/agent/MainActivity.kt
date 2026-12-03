@@ -1,6 +1,7 @@
 package com.jack.agent
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.graphics.Color
 import android.view.Gravity
@@ -84,8 +85,16 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
         )
+        val browserButton = Button(this).apply {
+            text = "ChatGPT Mini Tarayıcı"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, ChatGPTBrowserActivity::class.java))
+            }
+        }
+
         root.addView(input)
         root.addView(send)
+        root.addView(browserButton)
 
         setContentView(root)
     }
